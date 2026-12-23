@@ -16,7 +16,9 @@ APK. No conversation is stored, and no message content is logged.
 
 ### `POST /chat`
 
-Request:
+Two request shapes are accepted.
+
+Simple shape:
 
 ```json
 {
@@ -28,13 +30,33 @@ Request:
 }
 ```
 
-Response:
+Native Gemini shape (same body the Gemini API itself takes, text parts only):
 
 ```json
-{ "text": "...", "model": "gemini-3.5-flash-lite" }
+{
+  "contents": [
+    { "role": "user", "parts": [{ "text": "How much feed for 100 broilers?" }] }
+  ]
+}
 ```
 
-- `messages` is required: 1 to 24 items, each `{role, content}`.
+Response carries both shapes:
+
+```json
+{
+  "text": "...",
+  "model": "gemini-3.5-flash-lite",
+  "candidates": [ { "content": { "parts": [{ "text": "..." }] }, "finishReason": "STOP" } ],
+  "usageMetadata": { "...": "..." }
+}
+```
+
+`text` is for simple clients; `candidates` and `usageMetadata` are passed through
+from Gemini unchanged, so a client that already speaks Gemini only has to change
+its URL and stop sending its own key.
+
+- `messages` (or `contents`) is required: 1 to 24 items, each `{role, content}`
+  or `{role, parts:[{text}]}`.
 - Roles: `user`, `assistant` (or `model`), and `system` (sent as Gemini
   system instructions). The last message must be from the user.
 - Limits: 8,000 characters per message, 24,000 characters per request,
@@ -51,10 +73,11 @@ Response:
 | `GEMINI_MODEL`   | no       | `gemini-3.5-flash-lite` | Default model.                                 |
 | `ALLOWED_MODELS` | no       | value of `GEMINI_MODEL` | Comma-separated allow list for the `model` field |
 | `PORT`           | no       | `10000`                 | Set automatically by Render.                   |
+| `GEMINI_API_BASE`| no       | Google's v1beta URL     | Only for tests against a mock server.          |
 
 ## Rate limit
 
-20 requests per minute per IP address, counted in memory and reset every
+60 requests per minute per IP address, counted in memory and reset every
 minute. Extra requests get HTTP 429 with a `Retry-After` header.
 
 ## CORS

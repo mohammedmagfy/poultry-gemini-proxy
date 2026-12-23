@@ -12,7 +12,7 @@ const ALLOWED_MODELS = (process.env.ALLOWED_MODELS || DEFAULT_MODEL)
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
-const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const API_BASE = process.env.GEMINI_API_BASE || 'https://generativelanguage.googleapis.com/v1beta/models';
 
 const MAX_BODY = '64kb';
 const MAX_MESSAGES = 24;
@@ -20,7 +20,7 @@ const MAX_CHARS_PER_MESSAGE = 8000;
 const MAX_TOTAL_CHARS = 24000;
 const UPSTREAM_TIMEOUT_MS = 45000;
 
-const RATE_LIMIT = 20;
+const RATE_LIMIT = 60;
 const RATE_WINDOW_MS = 60 * 1000;
 
 const app = express();
@@ -87,46 +87,35 @@ app.post('/chat', rateLimit, async (req, res) => {
       return res.status(400).json({ error: 'bad_request', message: 'A JSON object body is required.' });
     }
 
-    const raw = body.messages;
-    if (!Array.isArray(raw) || raw.length === 0) {
-      return res.status(400).json({ error: 'bad_request', message: 'messages must be a non-empty array.' });
-    }
-    if (raw.length > MAX_MESSAGES) {
-      return res.status(413).json({ error: 'too_many_messages', message: 'At most ' + MAX_MESSAGES + ' messages per request.' });
-    }
-
-    const contents = [];
+    // Two accepted request shapes:
+    //  1. { messages: [{role, content}] }                     -> simple shape
+    //  2. { contents: [{role, parts:[{text}]}], ... }          -> native Gemini shape
+    let contents;
     let systemInstruction = null;
-    let totalChars = 0;
+    let native = false;
 
-    for (const m of raw) {
-      if (!m || typeof m !== 'object') {
-        return res.status(400).json({ error: 'bad_request', message: 'Each message must be an object with role and content.' });
+    if (Array.isArray(body.contents)) {
+      native = true;
+      const built = buildFromContents(body.contents);
+      if (built.error) return res.status(built.status).json({ error: built.error, message: built.message });
+      contents = built.contents;
+      if (body.systemInstruction && typeof body.systemInstruction === 'object') {
+        systemInstruction = body.systemInstruction;
       }
-      const role = String(m.role || 'user').toLowerCase();
-      const content = typeof m.content === 'string' ? m.content : '';
-      if (!content.trim()) {
-        return res.status(400).json({ error: 'bad_request', message: 'Each message needs non-empty content.' });
-      }
-      if (content.length > MAX_CHARS_PER_MESSAGE) {
-        return res.status(413).json({ error: 'message_too_long', message: 'A message is over ' + MAX_CHARS_PER_MESSAGE + ' characters.' });
-      }
-      totalChars += content.length;
-      if (totalChars > MAX_TOTAL_CHARS) {
-        return res.status(413).json({ error: 'conversation_too_long', message: 'The whole conversation is over ' + MAX_TOTAL_CHARS + ' characters.' });
-      }
-      if (role === 'system') {
-        systemInstruction = { parts: [{ text: content }] };
-        continue;
-      }
-      contents.push({
-        role: role === 'assistant' || role === 'model' ? 'model' : 'user',
-        parts: [{ text: content }],
+    } else if (Array.isArray(body.messages)) {
+      const built = buildFromMessages(body.messages);
+      if (built.error) return res.status(built.status).json({ error: built.error, message: built.message });
+      contents = built.contents;
+      systemInstruction = built.systemInstruction;
+    } else {
+      return res.status(400).json({
+        error: 'bad_request',
+        message: 'Send either messages:[{role,content}] or contents:[{role,parts:[{text}]}].',
       });
     }
 
     if (contents.length === 0) {
-      return res.status(400).json({ error: 'bad_request', message: 'messages needs at least one user message.' });
+      return res.status(400).json({ error: 'bad_request', message: 'At least one user message is required.' });
     }
     if (contents[contents.length - 1].role === 'model') {
       return res.status(400).json({
@@ -138,8 +127,13 @@ app.post('/chat', rateLimit, async (req, res) => {
     const requested = typeof body.model === 'string' ? body.model.trim() : '';
     const model = ALLOWED_MODELS.includes(requested) ? requested : DEFAULT_MODEL;
 
-    const payload = { contents };
+    const payload = { contents: contents };
     if (systemInstruction) payload.systemInstruction = systemInstruction;
+    // Pass generationConfig through on the native shape (sampling params the model
+    // ignores are harmless; thinking levels and response schema are useful).
+    if (native && body.generationConfig && typeof body.generationConfig === 'object') {
+      payload.generationConfig = body.generationConfig;
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -189,7 +183,13 @@ app.post('/chat', rateLimit, async (req, res) => {
       });
     }
 
-    res.json({ text: text, model: model });
+    // Both shapes in one response: {text} for simple clients, and the native
+    // candidates/usageMetadata for clients that already speak Gemini.
+    const out = { text: text, model: model };
+    if (data && Array.isArray(data.candidates)) out.candidates = data.candidates;
+    if (data && data.usageMetadata) out.usageMetadata = data.usageMetadata;
+    if (data && data.promptFeedback) out.promptFeedback = data.promptFeedback;
+    res.json(out);
   } catch (err) {
     if (err && err.name === 'AbortError') {
       return res.status(504).json({ error: 'upstream_timeout', message: 'The AI service took too long to answer.' });
@@ -197,6 +197,82 @@ app.post('/chat', rateLimit, async (req, res) => {
     return res.status(500).json({ error: 'server_error', message: 'Unexpected server error.' });
   }
 });
+
+// {messages:[{role, content}]} -> Gemini contents
+function buildFromMessages(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { status: 400, error: 'bad_request', message: 'messages must be a non-empty array.' };
+  }
+  if (raw.length > MAX_MESSAGES) {
+    return { status: 413, error: 'too_many_messages', message: 'At most ' + MAX_MESSAGES + ' messages per request.' };
+  }
+  const contents = [];
+  let systemInstruction = null;
+  let totalChars = 0;
+  for (const m of raw) {
+    if (!m || typeof m !== 'object') {
+      return { status: 400, error: 'bad_request', message: 'Each message must be an object with role and content.' };
+    }
+    const role = String(m.role || 'user').toLowerCase();
+    const content = typeof m.content === 'string' ? m.content : '';
+    if (!content.trim()) {
+      return { status: 400, error: 'bad_request', message: 'Each message needs non-empty content.' };
+    }
+    if (content.length > MAX_CHARS_PER_MESSAGE) {
+      return { status: 413, error: 'message_too_long', message: 'A message is over ' + MAX_CHARS_PER_MESSAGE + ' characters.' };
+    }
+    totalChars += content.length;
+    if (totalChars > MAX_TOTAL_CHARS) {
+      return { status: 413, error: 'conversation_too_long', message: 'The whole conversation is over ' + MAX_TOTAL_CHARS + ' characters.' };
+    }
+    if (role === 'system') {
+      systemInstruction = { parts: [{ text: content }] };
+      continue;
+    }
+    contents.push({
+      role: role === 'assistant' || role === 'model' ? 'model' : 'user',
+      parts: [{ text: content }],
+    });
+  }
+  return { contents: contents, systemInstruction: systemInstruction };
+}
+
+// Native Gemini {contents:[{role, parts:[{text}]}]} -> validated contents (text only)
+function buildFromContents(raw) {
+  if (raw.length === 0) {
+    return { status: 400, error: 'bad_request', message: 'contents must be a non-empty array.' };
+  }
+  if (raw.length > MAX_MESSAGES) {
+    return { status: 413, error: 'too_many_messages', message: 'At most ' + MAX_MESSAGES + ' messages per request.' };
+  }
+  const contents = [];
+  let totalChars = 0;
+  for (const c of raw) {
+    if (!c || typeof c !== 'object' || !Array.isArray(c.parts) || c.parts.length === 0) {
+      return { status: 400, error: 'bad_request', message: 'Each content needs a non-empty parts array.' };
+    }
+    const parts = [];
+    for (const p of c.parts) {
+      if (!p || typeof p !== 'object' || typeof p.text !== 'string') {
+        return { status: 400, error: 'unsupported_part', message: 'Only text parts are supported.' };
+      }
+      if (!p.text.trim()) {
+        return { status: 400, error: 'bad_request', message: 'A part has empty text.' };
+      }
+      if (p.text.length > MAX_CHARS_PER_MESSAGE) {
+        return { status: 413, error: 'message_too_long', message: 'A message is over ' + MAX_CHARS_PER_MESSAGE + ' characters.' };
+      }
+      totalChars += p.text.length;
+      if (totalChars > MAX_TOTAL_CHARS) {
+        return { status: 413, error: 'conversation_too_long', message: 'The whole conversation is over ' + MAX_TOTAL_CHARS + ' characters.' };
+      }
+      parts.push({ text: p.text });
+    }
+    const role = String(c.role || 'user').toLowerCase();
+    contents.push({ role: role === 'model' || role === 'assistant' ? 'model' : 'user', parts: parts });
+  }
+  return { contents: contents };
+}
 
 // Body-parser and other errors come back as JSON, never as an HTML stack page.
 app.use((err, req, res, next) => {
